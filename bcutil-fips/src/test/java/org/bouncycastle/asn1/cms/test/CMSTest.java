@@ -3,6 +3,9 @@ package org.bouncycastle.asn1.cms.test;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 
+import org.bouncycastle.asn1.ASN1EncodableVector;
+import org.bouncycastle.asn1.ASN1Integer;
+import org.bouncycastle.asn1.ASN1OctetString;
 import org.bouncycastle.asn1.ASN1OctetStringParser;
 import org.bouncycastle.asn1.ASN1Primitive;
 import org.bouncycastle.asn1.ASN1SequenceParser;
@@ -10,7 +13,13 @@ import org.bouncycastle.asn1.ASN1Set;
 import org.bouncycastle.asn1.ASN1SetParser;
 import org.bouncycastle.asn1.ASN1StreamParser;
 import org.bouncycastle.asn1.BERTags;
+import org.bouncycastle.asn1.DEROctetString;
 import org.bouncycastle.asn1.DERSet;
+import org.bouncycastle.asn1.DERTaggedObject;
+import org.bouncycastle.asn1.DLSequence;
+import org.bouncycastle.asn1.cms.Attribute;
+import org.bouncycastle.asn1.cms.AuthenticatedData;
+import org.bouncycastle.asn1.cms.CMSAttributes;
 import org.bouncycastle.asn1.cms.CMSObjectIdentifiers;
 import org.bouncycastle.asn1.cms.CompressedData;
 import org.bouncycastle.asn1.cms.ContentInfo;
@@ -22,6 +31,10 @@ import org.bouncycastle.asn1.cms.KEKRecipientInfo;
 import org.bouncycastle.asn1.cms.KeyTransRecipientInfo;
 import org.bouncycastle.asn1.cms.RecipientInfo;
 import org.bouncycastle.asn1.cms.SignedData;
+import org.bouncycastle.asn1.nist.NISTObjectIdentifiers;
+import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
+import org.bouncycastle.asn1.x509.AlgorithmIdentifier;
+import org.bouncycastle.util.Strings;
 import org.bouncycastle.util.encoders.Base64;
 import org.bouncycastle.util.io.Streams;
 import org.bouncycastle.util.test.SimpleTestResult;
@@ -301,6 +314,120 @@ public class CMSTest
         }
     }
 
+    private TestResult authenticatedTest()
+    {
+        try
+        {
+            ContentInfo info = ContentInfo.getInstance(ASN1Primitive.fromByteArray(envDataKEK));
+            ASN1Set recipientInfos = EnvelopedData.getInstance(info.getContent()).getRecipientInfos();
+            AlgorithmIdentifier macAlg = new AlgorithmIdentifier(PKCSObjectIdentifiers.id_hmacWithSHA256);
+            AlgorithmIdentifier digAlg = new AlgorithmIdentifier(NISTObjectIdentifiers.id_sha256);
+            ContentInfo encapContent = new ContentInfo(CMSObjectIdentifiers.data,
+                new DEROctetString(Strings.toByteArray("Eric H. Echidna")));
+            ASN1Set authAttrs = new DERSet(
+                new Attribute(CMSAttributes.contentType, new DERSet(CMSObjectIdentifiers.data)));
+            ASN1OctetString mac = new DEROctetString(new byte[32]);
+
+            //
+            // well formed: digestAlgorithm and authAttrs both absent
+            //
+            AuthenticatedData authData = new AuthenticatedData(null, recipientInfos, macAlg, null,
+                encapContent, null, mac, null);
+            info = new ContentInfo(CMSObjectIdentifiers.authenticatedData, authData);
+            authData = AuthenticatedData.getInstance(
+                ContentInfo.getInstance(ASN1Primitive.fromByteArray(info.getEncoded())).getContent());
+            if (authData.getDigestAlgorithm() != null || authData.getAuthAttrs() != null)
+            {
+                return new SimpleTestResult(false, getName() + ": CMS authenticated, unexpected digestAlgorithm/authAttrs");
+            }
+
+            //
+            // well formed: digestAlgorithm and authAttrs both present
+            //
+            authData = new AuthenticatedData(null, recipientInfos, macAlg, digAlg,
+                encapContent, authAttrs, mac, null);
+            info = new ContentInfo(CMSObjectIdentifiers.authenticatedData, authData);
+            authData = AuthenticatedData.getInstance(
+                ContentInfo.getInstance(ASN1Primitive.fromByteArray(info.getEncoded())).getContent());
+            if (authData.getDigestAlgorithm() == null || authData.getAuthAttrs() == null)
+            {
+                return new SimpleTestResult(false, getName() + ": CMS authenticated, missing digestAlgorithm/authAttrs");
+            }
+
+            //
+            // RFC 5652 9.1: digestAlgorithm and authAttrs must be present together. The MAC covers
+            // DER(authAttrs) when they are present and the content alone when they are not, so
+            // authAttrs inserted into a message without a digestAlgorithm would never be authenticated.
+            //
+            ASN1EncodableVector v = new ASN1EncodableVector();
+            v.add(new ASN1Integer(0));
+            v.add(recipientInfos);
+            v.add(macAlg);
+            v.add(encapContent);
+            v.add(new DERTaggedObject(false, 2, authAttrs));
+            v.add(mac);
+
+            if (!isMismatchRejected(new DLSequence(v)))
+            {
+                return new SimpleTestResult(false, getName() + ": CMS authenticated, authAttrs without digestAlgorithm accepted");
+            }
+
+            //
+            // the mirror of the above: digestAlgorithm present but authAttrs absent
+            //
+            v = new ASN1EncodableVector();
+            v.add(new ASN1Integer(0));
+            v.add(recipientInfos);
+            v.add(macAlg);
+            v.add(new DERTaggedObject(false, 1, digAlg));
+            v.add(encapContent);
+            v.add(mac);
+
+            if (!isMismatchRejected(new DLSequence(v)))
+            {
+                return new SimpleTestResult(false, getName() + ": CMS authenticated, digestAlgorithm without authAttrs accepted");
+            }
+
+            return new SimpleTestResult(true, getName() + ": Okay");
+        }
+        catch (Exception e)
+        {
+            return new SimpleTestResult(false, getName() + ": CMS authenticated failed - " + e.toString(), e);
+        }
+    }
+
+    private boolean isMismatchRejected(
+        DLSequence forgedAuthData)
+        throws Exception
+    {
+        // in-memory structure
+        try
+        {
+            AuthenticatedData.getInstance(forgedAuthData);
+            return false;
+        }
+        catch (IllegalArgumentException e)
+        {
+            if (!"digestAlgorithm and authAttrs must be set together".equals(e.getMessage()))
+            {
+                return false;
+            }
+        }
+
+        // the same structure as received in an encoded ContentInfo
+        ContentInfo forged = new ContentInfo(CMSObjectIdentifiers.authenticatedData, forgedAuthData);
+        ContentInfo received = ContentInfo.getInstance(ASN1Primitive.fromByteArray(forged.getEncoded()));
+        try
+        {
+            AuthenticatedData.getInstance(received.getContent());
+            return false;
+        }
+        catch (IllegalArgumentException e)
+        {
+            return "digestAlgorithm and authAttrs must be set together".equals(e.getMessage());
+        }
+    }
+
     public TestResult perform()
     {
         TestResult  res = compressionTest();
@@ -311,6 +438,12 @@ public class CMSTest
         }
         
         res = envelopedTest();
+        if (!res.isSuccessful())
+        {
+            return res;
+        }
+
+        res = authenticatedTest();
         if (!res.isSuccessful())
         {
             return res;
